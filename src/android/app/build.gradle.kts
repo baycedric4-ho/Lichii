@@ -94,7 +94,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.eden.eden_emulator"
+        applicationId = "io.github.zortos293.lichii"
         minSdk = 24
         targetSdk = 36
         versionName = getGitVersion()
