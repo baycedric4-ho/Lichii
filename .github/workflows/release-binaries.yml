@@ -1,0 +1,246 @@
+name: release-binaries
+
+# nightly.yml finds nightly runs of nx2's head by this name; test runs that don't publish differ.
+run-name: ${{ inputs.nightly && format('release-binaries nightly{0} {1}', !inputs.publish_release && ' test' || '', github.sha) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the binaries as a GitHub release
+        type: boolean
+        default: true
+      include_whats_new:
+        description: Include the staged What's New notes for this release
+        type: boolean
+        default: false
+      nightly:
+        description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
+        type: boolean
+        default: false
+      platforms:
+        description: Platforms of a test build; a published build always has all of them
+        type: choice
+        default: all
+        options:
+          - all
+          - android-arm64
+          - android-x86_64
+  push:
+    branches:
+      - nx2-experimental
+    paths:
+      - "src/**"
+      - "!src/tests/**"
+      - "CMakeLists.txt"
+      - "CMakeModules/**"
+      - "externals/**"
+      - "dist/**"
+      - "tools/**"
+      - ".patch/**"
+      - "cpmfile.json"
+      - ".github/workflows/release-binaries.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binaries-${{ github.ref }}${{ inputs.nightly && '-nightly' || '' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Prepare release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      label: ${{ steps.version.outputs.label }}
+      built: ${{ steps.version.outputs.built }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Refuse to publish a nightly from another branch
+        if: inputs.nightly && inputs.publish_release && github.ref != 'refs/heads/nx2'
+        run: |
+          echo "Only nx2 publishes the nightly pre-release; run other branches with publish_release=false"
+          exit 1
+
+      - name: Check out the release scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      - name: Choose the platforms
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: python3 -B tools/ci/release_matrix.py >> "$GITHUB_OUTPUT"
+
+      - name: Choose one display label for every package
+        id: version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ inputs.publish_release && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.token || '' }}
+          NIGHTLY: ${{ inputs.nightly }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: python3 -B tools/ci/build_label.py >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.platform }} APK
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3000M
+      CCACHE_COMPILERCHECK: content
+      GIT_TAG_NAME: ${{ needs.prepare-release.outputs.label || (inputs.nightly && 'nightly' || format('build-{0}', github.run_number)) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare-release.outputs.matrix) }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache glslang-tools nasm ninja-build pkg-config
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358 cmake;3.31.5"
+
+      - name: Restore CPM downloads
+        id: cpm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/cpm
+          key: cpm-android-v3-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'CMakeModules/CPM*.cmake', 'externals/**/CMakeLists.txt', 'src/**/CMakeLists.txt') }}
+          restore-keys: |
+            cpm-android-v3-
+
+      - name: Restore compiler objects
+        id: compiler-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: objects-${{ matrix.platform }}-v4-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            objects-${{ matrix.platform }}-v4-${{ github.sha }}-
+            objects-${{ matrix.platform }}-v4-
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK
+        working-directory: src/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew ${{ matrix.task }} --no-daemon --stacktrace
+
+      - name: Package APK
+        run: |
+          set -euo pipefail
+          apk=$(ls ${{ matrix.apk_glob }} | head -n 1)
+          test -s "$apk"
+          cp "$apk" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.apk"
+          ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.apk"
+
+      - name: Save CPM downloads
+        if: github.ref == 'refs/heads/nx2' && steps.cpm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/cpm
+          key: ${{ steps.cpm-cache.outputs.cache-primary-key }}
+
+      - name: Save compiler objects
+        if: github.ref == 'refs/heads/nx2' && !cancelled() && steps.compiler-cache.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      - name: Delete superseded caches
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools/ci/prune-caches.sh '^objects-${{ matrix.platform }}-v[0-9]+-' '${{ steps.compiler-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh '^cpm-android-v[0-9]+-' '${{ steps.cpm-cache.outputs.cache-primary-key }}'
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: lichii-${{ matrix.platform }}-${{ github.sha }}
+          path: lichii-${{ github.sha }}-${{ matrix.platform }}.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [prepare-release, build]
+    if: github.event_name == 'push' || inputs.publish_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      BUILT: ${{ needs.prepare-release.outputs.built }}
+    steps:
+      - name: Check out the nightly publish script
+        if: inputs.nightly
+        uses: actions/checkout@v5
+        with:
+          path: ci-src
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      - name: Download binaries
+        uses: actions/download-artifact@v7
+        with:
+          pattern: lichii-*-${{ github.sha }}
+          path: artifacts
+
+      - name: Package release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for file in artifacts/*/*.apk; do
+            cp "$file" "dist/$(basename "$file" | sed "s/-${GITHUB_SHA}//")"
+          done
+          ls -la dist
+
+          
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tag_name: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
+          name: ${{ needs.prepare-release.outputs.label || format('Lichii Android {0} build {1}', github.ref_name, github.run_number) }}
+          prerelease: true
+          files: dist/*.apk
+          body: |
+            Automatic Android build (`arm64-v8a` & `x86_64`).
+
+      
